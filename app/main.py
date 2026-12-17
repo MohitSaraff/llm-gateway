@@ -12,6 +12,10 @@ from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
 
 from app.config import Settings, get_settings
+from app.observability.database import RequestLogStore
+from app.observability.logging import configure_logging
+from app.observability.metrics import metrics_router, record_circuit_breaker_state
+from app.observability.tracing import configure_tracing
 from app.providers.registry import ProviderRegistry
 from app.ratelimit.token_bucket import RedisTokenBucketRateLimiter
 from app.resilience.circuit_breaker import CircuitBreakerRegistry
@@ -24,8 +28,10 @@ def create_app(
     *,
     http_client: httpx.AsyncClient | None = None,
     redis_client: Any = None,
+    log_store: RequestLogStore | None = None,
 ) -> FastAPI:
     active_settings = settings or get_settings()
+    configure_logging(active_settings.log_level)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -45,6 +51,10 @@ def create_app(
                 socket_timeout=1.0,
             )
 
+        owns_log_store = log_store is None
+        active_log_store = log_store or RequestLogStore(active_settings.database_url)
+        await active_log_store.init_db()
+
         registry = ProviderRegistry.from_settings(active_settings, client)
         breakers = CircuitBreakerRegistry(
             failure_threshold=active_settings.cb_failure_threshold,
@@ -52,7 +62,8 @@ def create_app(
             half_open_max_calls=active_settings.cb_half_open_max_calls,
         )
         for name in registry.provider_names:
-            breakers.get(name)
+            breaker = breakers.get(name)
+            record_circuit_breaker_state(provider=name, state=breaker.state)
 
         resilient_router = ResilientRouter(
             registry=registry,
@@ -76,6 +87,7 @@ def create_app(
         app.state.settings = active_settings
         app.state.http_client = client
         app.state.redis_client = active_redis
+        app.state.log_store = active_log_store
         app.state.provider_registry = registry
         app.state.circuit_breakers = breakers
         app.state.resilient_router = resilient_router
@@ -83,6 +95,8 @@ def create_app(
         try:
             yield
         finally:
+            if owns_log_store:
+                await active_log_store.close()
             if owns_redis and active_redis is not None:
                 await active_redis.aclose()
             if owns_client:
@@ -112,6 +126,9 @@ def create_app(
 
     app.include_router(health.router)
     app.include_router(chat.router)
+    app.include_router(metrics_router)
+
+    configure_tracing(app, active_settings)
     return app
 
 
