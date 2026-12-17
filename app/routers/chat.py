@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from app.auth import require_api_key
 from app.providers.base import ProviderError
+from app.ratelimit.token_bucket import RateLimitExceededError, RedisTokenBucketRateLimiter
 from app.resilience.router import ResilientRouter
 from app.schemas import (
     ChatCompletionRequest,
@@ -36,7 +37,7 @@ async def create_chat_completion(
     payload: ChatCompletionRequest,
     request: Request,
     response: Response,
-    _key_id: str = Depends(require_api_key),
+    key_id: str = Depends(require_api_key),
 ) -> ChatCompletionResponse:
     if payload.stream:
         raise HTTPException(
@@ -49,6 +50,29 @@ async def create_chat_completion(
                 }
             },
         )
+
+    rate_limiter: RedisTokenBucketRateLimiter = request.app.state.rate_limiter
+    try:
+        rl_result = await rate_limiter.check(api_key_id=key_id, model=payload.model)
+    except RateLimitExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "error": {
+                    "message": str(exc),
+                    "type": "rate_limit_error",
+                    "code": f"rate_limit_{exc.result.scope}",
+                }
+            },
+            headers={
+                "Retry-After": exc.retry_after_header,
+                "X-RateLimit-Limit": str(exc.result.limit),
+                "X-RateLimit-Remaining": "0",
+            },
+        ) from exc
+
+    response.headers["X-RateLimit-Limit"] = str(rl_result.limit)
+    response.headers["X-RateLimit-Remaining"] = str(rl_result.remaining)
 
     resilient_router: ResilientRouter = request.app.state.resilient_router
     try:
