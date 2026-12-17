@@ -2,23 +2,40 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import AsyncIterator
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from app.config import Settings, get_settings
+from app.providers.registry import ProviderRegistry
 from app.routers import chat, health
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    http_client: httpx.AsyncClient | None = None,
+) -> FastAPI:
     active_settings = settings or get_settings()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        owns_client = http_client is None
+        client = http_client or httpx.AsyncClient(
+            timeout=httpx.Timeout(active_settings.provider_timeout_seconds),
+            limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+        )
         app.state.settings = active_settings
-        yield
+        app.state.http_client = client
+        app.state.provider_registry = ProviderRegistry.from_settings(active_settings, client)
+        try:
+            yield
+        finally:
+            if owns_client:
+                await client.aclose()
 
     app = FastAPI(
         title="LLM Gateway",

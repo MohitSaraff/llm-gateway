@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import HTTPException, Request, status
 
 from app.config import Settings, get_settings
 
@@ -31,11 +31,9 @@ def api_key_fingerprint(api_key: str) -> str:
     return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12]
 
 
-async def require_api_key(
-    request: Request,
-    settings: Settings = Depends(get_settings),
-) -> str:
+async def require_api_key(request: Request) -> str:
     """Validate the caller's API key and return its fingerprint."""
+    settings: Settings = getattr(request.app.state, "settings", None) or get_settings()
     provided = _extract_api_key(request)
     if not provided:
         raise HTTPException(
