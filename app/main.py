@@ -4,13 +4,16 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from redis.asyncio import Redis
 
 from app.config import Settings, get_settings
 from app.providers.registry import ProviderRegistry
+from app.ratelimit.token_bucket import RedisTokenBucketRateLimiter
 from app.resilience.circuit_breaker import CircuitBreakerRegistry
 from app.resilience.router import ResilientRouter
 from app.routers import chat, health
@@ -20,6 +23,7 @@ def create_app(
     settings: Settings | None = None,
     *,
     http_client: httpx.AsyncClient | None = None,
+    redis_client: Any = None,
 ) -> FastAPI:
     active_settings = settings or get_settings()
 
@@ -30,6 +34,17 @@ def create_app(
             timeout=httpx.Timeout(active_settings.provider_timeout_seconds),
             limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
         )
+
+        owns_redis = redis_client is None and active_settings.rate_limit_enabled
+        active_redis = redis_client
+        if active_redis is None and active_settings.rate_limit_enabled:
+            active_redis = Redis.from_url(
+                active_settings.redis_url,
+                decode_responses=False,
+                socket_connect_timeout=1.0,
+                socket_timeout=1.0,
+            )
+
         registry = ProviderRegistry.from_settings(active_settings, client)
         breakers = CircuitBreakerRegistry(
             failure_threshold=active_settings.cb_failure_threshold,
@@ -48,14 +63,28 @@ def create_app(
             retry_max_delay_seconds=active_settings.retry_max_delay_seconds,
         )
 
+        rate_limiter = RedisTokenBucketRateLimiter(
+            active_redis,
+            enabled=active_settings.rate_limit_enabled,
+            fail_open=active_settings.rate_limit_fail_open,
+            key_capacity=active_settings.rate_limit_key_capacity,
+            key_refill_per_sec=active_settings.rate_limit_key_refill_per_sec,
+            model_capacity=active_settings.rate_limit_model_capacity,
+            model_refill_per_sec=active_settings.rate_limit_model_refill_per_sec,
+        )
+
         app.state.settings = active_settings
         app.state.http_client = client
+        app.state.redis_client = active_redis
         app.state.provider_registry = registry
         app.state.circuit_breakers = breakers
         app.state.resilient_router = resilient_router
+        app.state.rate_limiter = rate_limiter
         try:
             yield
         finally:
+            if owns_redis and active_redis is not None:
+                await active_redis.aclose()
             if owns_client:
                 await client.aclose()
 
