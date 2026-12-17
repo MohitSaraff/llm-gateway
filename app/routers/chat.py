@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from app.auth import require_api_key
+from app.providers.base import ProviderError
+from app.providers.registry import ProviderRegistry
 from app.schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -32,6 +34,8 @@ async def list_models(_key_id: str = Depends(require_api_key)) -> ModelListRespo
 @router.post("/chat/completions", response_model=ChatCompletionResponse)
 async def create_chat_completion(
     payload: ChatCompletionRequest,
+    request: Request,
+    response: Response,
     _key_id: str = Depends(require_api_key),
 ) -> ChatCompletionResponse:
     if payload.stream:
@@ -46,13 +50,22 @@ async def create_chat_completion(
             },
         )
 
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail={
-            "error": {
-                "message": f"No provider adapter registered for model '{payload.model}'.",
-                "type": "server_error",
-                "code": "provider_not_configured",
-            }
-        },
-    )
+    registry: ProviderRegistry = request.app.state.provider_registry
+    try:
+        adapter, target_model = registry.resolve(payload.model)
+        provider_resp = await adapter.chat_completion(payload, model_override=target_model)
+    except ProviderError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={
+                "error": {
+                    "message": exc.message,
+                    "type": "provider_error",
+                    "code": exc.provider,
+                }
+            },
+        ) from exc
+
+    response.headers["X-Gateway-Provider"] = provider_resp.provider
+    response.headers["X-Gateway-Model"] = provider_resp.model
+    return provider_resp.completion
