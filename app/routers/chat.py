@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from app.auth import require_api_key
 from app.providers.base import ProviderError
-from app.providers.registry import ProviderRegistry
+from app.resilience.router import ResilientRouter
 from app.schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -50,10 +50,9 @@ async def create_chat_completion(
             },
         )
 
-    registry: ProviderRegistry = request.app.state.provider_registry
+    resilient_router: ResilientRouter = request.app.state.resilient_router
     try:
-        adapter, target_model = registry.resolve(payload.model)
-        provider_resp = await adapter.chat_completion(payload, model_override=target_model)
+        outcome = await resilient_router.route_chat_completion(payload)
     except ProviderError as exc:
         raise HTTPException(
             status_code=exc.status_code,
@@ -66,6 +65,8 @@ async def create_chat_completion(
             },
         ) from exc
 
-    response.headers["X-Gateway-Provider"] = provider_resp.provider
-    response.headers["X-Gateway-Model"] = provider_resp.model
-    return provider_resp.completion
+    response.headers["X-Gateway-Provider"] = outcome.response.provider
+    response.headers["X-Gateway-Model"] = outcome.response.model
+    response.headers["X-Gateway-Fallback"] = "true" if outcome.used_fallback else "false"
+    response.headers["X-Gateway-Attempts"] = str(outcome.total_attempts)
+    return outcome.response.completion
